@@ -2,7 +2,7 @@
 
     import { createClient } from "@/lib/supabase/server"
     import { sendOrderNotification } from "@/lib/telegram/bot"
-    import { sendMetaPurchaseToConversionsApi } from "@/lib/meta-capi"
+    import { sendMetaPurchaseToConversionsApi, splitCityAndState } from "@/lib/meta-capi"
 
     export async function createOrderWithTelegramConfirmation(orderData: {
       userId: string
@@ -108,7 +108,8 @@
           email: orderData.customerEmail,
           phone: orderData.customerPhone,
           fullName: orderData.customerName,
-          city: orderData.customerCity,
+          ...splitCityAndState(orderData.customerCity),
+          zip: orderData.customerZip,
           country: "dz",
           externalId: orderData.userId,
           contentIds: orderData.items.map((item) => item.productId),
@@ -252,7 +253,8 @@
           email: orderData.guestEmail,
           phone: orderData.customerPhone,
           fullName: orderData.customerName,
-          city: orderData.customerCity,
+          ...splitCityAndState(orderData.customerCity),
+          zip: orderData.customerZip,
           country: "dz",
           contentIds: orderData.items.map((item) => item.productId),
           contents: orderData.items.map((item) => ({

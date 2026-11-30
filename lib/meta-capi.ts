@@ -12,13 +12,19 @@
  *   NEXT_PUBLIC_META_PIXEL_ID          (fallback)
  *   NEXT_PUBLIC_FACEBOOK_PIXEL_ID      (fallback)
  *   META_CAPI_TEST_EVENT_CODE          (optional, e.g. TEST12345 for Test Events)
- *   META_CAPI_API_VERSION              (optional, defaults to v21.0)
+ *   META_CAPI_API_VERSION              (optional, defaults to v25.0)
  */
 
 import { createHash } from "crypto"
 import { cookies, headers } from "next/headers"
+import { after } from "next/server"
 
 const DEFAULT_PIXEL_ID = "1409111558024279"
+const DEFAULT_API_VERSION = "v25.0"
+
+/** Network budget for one Graph API call, and how many times we try. */
+const CAPI_TIMEOUT_MS = 8000
+const CAPI_MAX_ATTEMPTS = 3
 
 function resolvePixelId(): string {
   return String(
@@ -54,6 +60,25 @@ function normalizePhone(value: string): string {
   if (digits.startsWith("213")) return digits
   if (digits.startsWith("0")) return `213${digits.replace(/^0+/, "")}`
   return digits
+}
+
+/**
+ * Orders store the location as "Commune, Wilaya" in a single string. The pixel
+ * sends the commune as `ct` and the wilaya as `st`, so the server must do the
+ * same, otherwise the hashes differ and Meta cannot match the two events.
+ */
+export function splitCityAndState(location?: string | null): {
+  city?: string
+  state?: string
+} {
+  const parts = (location ?? "")
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean)
+
+  if (parts.length === 0) return {}
+  if (parts.length === 1) return { city: parts[0] }
+  return { city: parts[0], state: parts[parts.length - 1] }
 }
 
 export interface MetaCapiUserData {
@@ -140,11 +165,78 @@ function buildUserData(input: MetaCapiUserData): Record<string, unknown> {
   return userData
 }
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/**
+ * POSTs one payload to the Graph API with a timeout and retries.
+ *
+ * Retries network errors, timeouts, 429 and 5xx. A 4xx (bad token, bad
+ * payload) is not retried because repeating it can never succeed.
+ */
+async function postToConversionsApi(
+  url: string,
+  payload: Record<string, unknown>,
+  eventId: string,
+): Promise<void> {
+  for (let attempt = 1; attempt <= CAPI_MAX_ATTEMPTS; attempt++) {
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        cache: "no-store",
+        signal: AbortSignal.timeout(CAPI_TIMEOUT_MS),
+      })
+
+      if (response.ok) {
+        const result = (await response.json().catch(() => null)) as {
+          events_received?: number
+          fbtrace_id?: string
+        } | null
+
+        console.log("[Meta CAPI] Purchase sent:", {
+          eventId,
+          attempt,
+          eventsReceived: result?.events_received,
+          fbtraceId: result?.fbtrace_id,
+        })
+        return
+      }
+
+      const body = await response.text().catch(() => "")
+      const retryable = response.status === 429 || response.status >= 500
+
+      console.error(
+        `[Meta CAPI] Purchase failed (${response.status}) event_id=${eventId} attempt=${attempt}/${CAPI_MAX_ATTEMPTS}:`,
+        body.slice(0, 500),
+      )
+
+      if (!retryable) return
+    } catch (error) {
+      console.error(
+        `[Meta CAPI] Purchase request error event_id=${eventId} attempt=${attempt}/${CAPI_MAX_ATTEMPTS}:`,
+        error,
+      )
+    }
+
+    if (attempt < CAPI_MAX_ATTEMPTS) {
+      await sleep(500 * 2 ** (attempt - 1))
+    }
+  }
+
+  console.error(
+    `[Meta CAPI] Purchase LOST after ${CAPI_MAX_ATTEMPTS} attempts, event_id=${eventId}. ` +
+      "Replay it from Events Manager or the order record.",
+  )
+}
+
 /**
  * Sends a server-side Purchase event that matches the browser pixel event.
  *
- * Never throws: a CAPI failure must not break order creation. Errors are only
- * logged so they show up in `pm2 logs`.
+ * Never throws: a CAPI failure must not break order creation. The request
+ * context (headers, cookies) is read up front, then the network call runs
+ * after the response is sent, so checkout is not slowed down by Meta. If the
+ * post-response hook is unavailable the call is awaited instead.
  */
 export async function sendMetaPurchaseToConversionsApi(
   input: MetaPurchaseCapiInput,
@@ -242,38 +334,19 @@ export async function sendMetaPurchaseToConversionsApi(
     const testEventCode = process.env.META_CAPI_TEST_EVENT_CODE?.trim()
     if (testEventCode) payload.test_event_code = testEventCode
 
-    const apiVersion = process.env.META_CAPI_API_VERSION?.trim() || "v21.0"
+    const apiVersion =
+      process.env.META_CAPI_API_VERSION?.trim() || DEFAULT_API_VERSION
     const url = `https://graph.facebook.com/${apiVersion}/${pixelId}/events`
 
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      cache: "no-store",
-    })
+    const deliver = () => postToConversionsApi(url, payload, input.eventId)
 
-    if (!response.ok) {
-      const body = await response.text().catch(() => "")
-      console.error(
-        `[Meta CAPI] Purchase failed (${response.status}):`,
-        body.slice(0, 500),
-      )
-      return
+    try {
+      after(deliver)
+    } catch {
+      // `after()` only works inside a request scope. Fall back to waiting.
+      await deliver()
     }
-
-    const result = (await response.json().catch(() => null)) as {
-      events_received?: number
-      fbtrace_id?: string
-    } | null
-
-    console.log("[Meta CAPI] Purchase sent:", {
-      eventId: input.eventId,
-      value: customData.value,
-      currency,
-      eventsReceived: result?.events_received,
-      fbtraceId: result?.fbtrace_id,
-    })
   } catch (error) {
-    console.error("[Meta CAPI] Purchase request error:", error)
+    console.error("[Meta CAPI] Purchase could not be prepared:", error)
   }
 }
