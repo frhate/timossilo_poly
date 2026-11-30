@@ -216,10 +216,13 @@ const handleSubmitOrder = async (e: React.FormEvent) => {
             })),
           })
 
+          // Fire the browser Purchase the moment the order exists, before any
+          // other work, so it cannot be lost if the tab is closed or the
+          // in-app browser kills the page during the steps below.
+          trackPurchase(orderNumber)
+
           // Clear guest cart from localStorage
           guestCart.clear()
-
-          trackPurchase(orderNumber)
 
           router.push(`/order-success/${orderId}`)
         } else {
@@ -250,6 +253,10 @@ const handleSubmitOrder = async (e: React.FormEvent) => {
             telegramChatId: telegramChatId || undefined,
           })
 
+          // Same as the guest flow: send the browser Purchase before the
+          // profile and cart cleanup round-trips.
+          trackPurchase(orderNumber)
+
           // Update or insert user profile
           const profileData = {
             id: user.user.id,
@@ -279,8 +286,6 @@ const handleSubmitOrder = async (e: React.FormEvent) => {
             console.error("Cart clear error:", cartError)
             // Don't throw - cart clear is not critical
           }
-
-          trackPurchase(orderNumber)
 
           router.push(`/order-success/${orderId}`)
         }
